@@ -1,0 +1,150 @@
+import { type Request, type Response,Router } from 'express';
+
+import dispatcher from '../helpers/dispatcher.ts';
+import errors from '../helpers/errors.ts';
+import globalUtils from '../helpers/globalutils.ts';
+import Twitch from '../helpers/integrations/twitch.ts';
+import { prisma } from '../prisma.ts';
+import { AccountService } from './services/accountService.ts';
+
+const router = Router({ mergeParams: true });
+const integrationConfig = globalUtils.config.integration_config;
+
+export interface PendingCallback {
+  token: string;
+  platform: string;
+  user_agent: string;
+  release_date: string;
+};
+
+//to-do move to use a service
+
+let pendingCallback: PendingCallback[] = [];
+
+router.get('/:platform/authorize', (req: Request, res: Response) => {
+  const token = req.query.token as string;
+  const platform = req.params.platform as string;
+
+  if (!token) {
+    res.status(401).json(errors.response_401.UNAUTHORIZED);
+    return;
+  }
+
+  const checkPlatform = integrationConfig.find((x) => x.platform == platform);
+
+  if (!checkPlatform) {
+    res.status(400).json({
+      code: 400,
+      message: 'This platform is not currently supported by ReviveCord. Try again later.',
+    });
+    return;
+  }
+
+  pendingCallback.push({
+    token: token,
+    platform: platform,
+    user_agent: req.headers['user-agent'] ?? 'unknown',
+    release_date: req.client_build || 'unknown',
+  });
+
+  if (!checkPlatform.client_id || !checkPlatform.redirect_uri) {
+    res.status(400).json({
+      code: 400,
+      message: 'This platform is currently incorrectly setup by this instance. Try again later.',
+    });
+    return;
+  }
+
+  res.redirect(
+    `https://id.twitch.tv/oauth2/authorize?response_type=code&client_id=${checkPlatform.client_id}&redirect_uri=${encodeURI(checkPlatform.redirect_uri)}&scope=channel_subscriptions+channel_check_subscription+channel%3Aread%3Asubscriptions&state=3ebc725b6bf7dfd21f353c5e8f91c212`,
+  );
+});
+
+router.get('/:platform/callback', async (req: Request, res: Response) => {
+  const code = req.query.code as string;
+  const platform = req.params.platform as string;
+  //let state = req.params.state;
+  const pending = pendingCallback.find(
+    (x) => x.user_agent == req.headers['user-agent'] && x.release_date == req.client_build,
+  );
+
+  if (!pending) {
+    return res.status(401).json(errors.response_401.UNAUTHORIZED);
+  }
+
+  const token = pending.token;
+
+  if (!token) {
+    return res.status(401).json(errors.response_401.UNAUTHORIZED);
+  }
+
+  const account = await AccountService.getByToken(token);
+
+  if (!account) {
+    return res.status(401).json(errors.response_401.UNAUTHORIZED);
+  }
+
+  if (platform != 'twitch') {
+    return res.status(400).json({
+      code: 400,
+      message: 'Unsupported platform',
+    });
+  } //Whats the error here?
+
+  if (!code) {
+    return res.status(400).json({
+      code: 400,
+      message: 'Something went wrong while connecting your account. Try again later.',
+    });
+  }
+
+  const twitch = new Twitch(code);
+  const access_token = await twitch.getAccessToken();
+
+  if (access_token == null) {
+    return res.status(400).json({
+      code: 400,
+      message: 'Something went wrong while connecting your account. Try again later.',
+    });
+  }
+
+  const user = await twitch.getUser(access_token);
+
+  if (user == null) {
+    return res.status(400).json({
+      code: 400,
+      message: 'Something went wrong while connecting your account. Try again later.',
+    });
+  }
+
+  await prisma.connectedAccount.upsert({
+    where: {
+      user_id_platform: {
+        user_id: account.id,
+        platform: platform
+      }
+    },
+   update: {
+      username: user.login,
+      account_id: user.id, 
+    },
+    create: {
+      user_id: account.id,
+      account_id: user.id,
+      username: user.login,
+      platform: platform,
+      connected_at: new Date().toISOString()
+    }
+  });
+
+  pendingCallback = pendingCallback.filter((x) => x !== pending);
+
+  await dispatcher.dispatchEventTo(account.id, 'USER_CONNECTIONS_UPDATE', {});
+
+  return res.status(200).json({
+    code: 200,
+    message: 'Success',
+  });
+});
+
+export default router;

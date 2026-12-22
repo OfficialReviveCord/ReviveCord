@@ -27,5 +27,9 @@ game28.dta
 # temporary build of the game before being moved to Compiled/ folder
 *.exe
 
+# Local configuration in the imported source tree
+Oldcord/.env*
+!Oldcord/.env_example
+
 # Log files
 warnings.log
